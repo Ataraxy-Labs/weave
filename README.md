@@ -334,6 +334,17 @@ Resolve conflicts with `jj resolve --tool weave`, or set as default:
 jj config set --user ui.merge-editor "weave"
 ```
 
+A multi-sided conflict has more than two sides. jj's external merge tools are
+invoked with one base and two sides, so the extra sides have to be passed by
+whatever invokes the driver: put them after the base and add `--reduce-sides`.
+The driver folds them pairwise, left to right, through the entity merge, and
+stops at the first conflict (writing it with markers, exit 1). Two sides need
+no flag.
+
+```bash
+weave-driver $base $left $right $extra_side -o $output -l $len -p $path --reduce-sides
+```
+
 ## Preview
 
 Dry-run a merge to see what weave would do:
