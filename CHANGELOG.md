@@ -11,6 +11,8 @@ so `weave-core`, `weave-crdt`, `weave-driver`, `weave-cli`, `weave-mcp`,
 
 ### Added
 
+- `weave-driver --reduce-sides` folds a multi-sided conflict (a jj conflict with more than two sides) pairwise through the entity merge, left to right. Extra sides are passed as positionals after the base; the fold stops at the first conflict, writes it with markers and exits 1. The git merge-driver shape (`%O %A %B %L %P`) is unchanged.
+
 - Quarto documents (`.qmd`) are treated as prose like Markdown: merges keep their paragraph order, `rename` with `everywhere` updates them, and the docs list `.qmd`. Entity merging by heading follows once weave depends on the sem-core release that registers `.qmd` (Ataraxy-Labs/sem#542). Thanks @athyfr for the request (#216).
 
 ## [0.7.1] - 2026-11-02
