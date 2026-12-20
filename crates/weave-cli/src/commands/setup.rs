@@ -47,14 +47,10 @@ pub(crate) fn run(
         which_driver()?
     };
 
-    // Verify driver exists
-    if !Path::new(&driver).exists()
-        && Command::new("which")
-            .arg(&driver)
-            .output()
-            .map(|o| !o.status.success())
-            .unwrap_or(true)
-    {
+    // Verify driver exists. Do not shell out to Unix `which` — that binary is
+    // absent on stock Windows, which made setup warn even when scoop/chocolatey
+    // had already put `weave-driver.exe` on PATH.
+    if !driver_is_resolvable(&driver) {
         eprintln!(
             "{} Driver binary '{}' not found. Build with `cargo build --release` first.",
             "warning:".yellow().bold(),
@@ -278,25 +274,76 @@ fn git_path(requested_path: &str) -> Result<PathBuf, Box<dyn std::error::Error>>
     Ok(PathBuf::from(path))
 }
 
-fn which_driver() -> Result<String, Box<dyn std::error::Error>> {
-    // Check PATH first — this returns the stable symlink path on package managers
-    // like Homebrew, avoiding breakage when the versioned Cellar path changes on
-    // upgrade (see https://github.com/Ataraxy-Labs/weave/issues/91).
-    if let Ok(output) = Command::new("which").arg("weave-driver").output() {
-        if output.status.success() {
-            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !path.is_empty() {
-                return Ok(path);
+/// Filename git / PATH expect for the merge driver on this platform
+/// (`weave-driver` on Unix, `weave-driver.exe` on Windows).
+fn driver_binary_name() -> String {
+    format!("weave-driver{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// Walk a PATH-like value for `name`, also trying the platform executable
+/// suffix when `name` has none. Returns the first existing file path
+/// (Homebrew's stable shim/symlink when that is what PATH points at — see
+/// issue #91).
+fn find_on_path_in(name: &str, path_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let path_var = path_var?;
+    let mut candidates = vec![name.to_string()];
+    if std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_none()
+        && !std::env::consts::EXE_SUFFIX.is_empty()
+    {
+        candidates.push(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    }
+
+    for dir in std::env::split_paths(path_var) {
+        for cand in &candidates {
+            let full = dir.join(cand);
+            if full.is_file() {
+                return Some(full);
             }
         }
     }
+    None
+}
 
-    // Fall back to checking next to current executable (e.g. local cargo build)
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    find_on_path_in(name, std::env::var_os("PATH").as_deref())
+}
+
+fn driver_is_resolvable(driver: &str) -> bool {
+    let path = Path::new(driver);
+    if path.is_file() {
+        return true;
+    }
+    // Bare command name (no directory): resolve via PATH, including `.exe`.
+    if path.components().count() == 1 {
+        return find_on_path(driver).is_some();
+    }
+    false
+}
+
+fn which_driver() -> Result<String, Box<dyn std::error::Error>> {
+    // Check PATH first — prefer the stable package-manager shim on PATH over a
+    // versioned Cellar/apps path next to the current exe (see
+    // https://github.com/Ataraxy-Labs/weave/issues/91). Implemented without
+    // shelling out to `which`/`where`, so Windows scoop installs work.
+    if let Some(path) = find_on_path("weave-driver") {
+        return Ok(path.to_string_lossy().to_string());
+    }
+
+    // Fall back to checking next to current executable (e.g. local cargo build
+    // or a side-by-side release zip that includes both binaries).
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let candidate = dir.join("weave-driver");
-            if candidate.exists() {
+            let candidate = dir.join(driver_binary_name());
+            if candidate.is_file() {
                 return Ok(candidate.to_string_lossy().to_string());
+            }
+            // Unix cargo builds and some layouts still use a suffix-less name.
+            let bare = dir.join("weave-driver");
+            if bare.is_file() {
+                return Ok(bare.to_string_lossy().to_string());
             }
         }
     }
@@ -306,7 +353,39 @@ fn which_driver() -> Result<String, Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{add_supported_patterns, supported_patterns};
+    use super::{add_supported_patterns, driver_binary_name, find_on_path_in, supported_patterns};
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn driver_binary_name_uses_platform_exe_suffix() {
+        let name = driver_binary_name();
+        assert!(
+            name.starts_with("weave-driver"),
+            "unexpected driver name {name}"
+        );
+        assert_eq!(&name["weave-driver".len()..], std::env::consts::EXE_SUFFIX);
+    }
+
+    #[test]
+    fn find_on_path_in_resolves_exe_suffix_without_mutating_env() {
+        // Fake PATH entry only — no process-global PATH mutation, so parallel
+        // tests stay isolated. Covers the Windows scoop case: PATH has the
+        // dir, disk has `weave-driver.exe`, lookup asked for `weave-driver`.
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("weave-driver-detect-{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join(driver_binary_name());
+        fs::write(&fake, b"fake").unwrap();
+
+        let found = find_on_path_in("weave-driver", Some(dir.as_os_str()));
+        assert_eq!(found.as_deref(), Some(fake.as_path()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn add_supported_patterns_adds_all_supported_patterns() {
