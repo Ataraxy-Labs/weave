@@ -16,6 +16,17 @@
 //! either side stated it, and it parses when both sides do. A composition that
 //! fails a check is written as a conflict instead — the merge fails closed.
 //!
+//! ## Multi-sided conflicts (jj)
+//!
+//! jj hands an external merge tool one base and two sides; a multi-sided
+//! conflict has more. `--reduce-sides` accepts them as extra positionals and
+//! folds them pairwise, left to right, through weave-core's entity merge
+//! (there is no N-way primitive there, and the driver must not invent one).
+//! The fold stops at the first conflict: that intermediate, with markers, is
+//! what is written, the exit is 1, and the sides after it are named on stderr
+//! and NOT folded. A fold that completed is verified like any other merge, so
+//! exit 0 still means every side was merged and the result was checked.
+//!
 //! ## Warnings channel (stderr, machine-parseable)
 //!
 //! "Clean" is not the same as "safe". When the merge resolves cleanly but
@@ -80,14 +91,25 @@ weave-driver — entity-level semantic merge driver for git and jj
 USAGE:
     weave-driver <base> <ours> <theirs> [marker-size] [file-path]
     weave-driver <base> <ours> <theirs> -o <output> [-l <marker-length>] [-p <path>]
+    weave-driver <base> <side>... --reduce-sides [-o <output>] [-l <len>] [-p <path>]
 
     git invokes this as:  weave-driver %O %A %B %L %P
     jj  invokes this as:  weave-driver $base $left $right -o $out -l $len -p $path
 
+    Two sides is the ordinary 3-way merge. More than two sides (a multi-sided
+    jj conflict) is folded pairwise, left to right, and only with
+    --reduce-sides: base is the ancestor, each positional after it is one side,
+    and each side is merged into the running result. The fold stops at the
+    first conflict; later sides are named on stderr and not folded.
+
 FLAGS:
-    -o, --output <path>          write the merged result here (default: <ours>)
+    -o, --output <path>          write the merged result here (default: the
+                                 first side, git's %A)
     -l, --marker-length <n>      use standard git-compatible conflict markers
     -p, --path <path>            the real repository path of the file
+        --reduce-sides           fold more than two side files pairwise through
+                                 the entity merge (needed to pass a 4+ sided jj
+                                 conflict). Two sides merge without it.
         --audit                  write a per-entity resolution audit as JSON
     -h, --help                   print this help
     -V, --version                print version
@@ -183,6 +205,13 @@ enum Refusal {
     #[error("expected at least <base> <ours> <theirs>, got {got}")]
     NotEnoughArguments { got: usize },
 
+    #[error(
+        "got {got} positional arguments: git passes at most 5 \
+         (<base> <ours> <theirs> [marker-size] [file-path]); \
+         pass --reduce-sides to fold more than two side files"
+    )]
+    AmbiguousExtraArguments { got: usize },
+
     #[error("failed to read {label} file '{path}': {source}")]
     UnreadableInput {
         label: &'static str,
@@ -209,6 +238,7 @@ impl Refusal {
         match self {
             Refusal::FlagNeedsValue { .. } => "flag_needs_value",
             Refusal::NotEnoughArguments { .. } => "not_enough_arguments",
+            Refusal::AmbiguousExtraArguments { .. } => "ambiguous_extra_arguments",
             Refusal::UnreadableInput { .. } => "unreadable_input",
             Refusal::BinaryInput { .. } => "binary_input",
             Refusal::UnwritableOutput { .. } => "unwritable_output",
@@ -239,9 +269,13 @@ fn main() {
                 }));
             }
             eprintln!("weave: {refusal}");
-            if let Refusal::NotEnoughArguments { .. } = refusal {
+            if matches!(
+                refusal,
+                Refusal::NotEnoughArguments { .. } | Refusal::AmbiguousExtraArguments { .. }
+            ) {
                 eprintln!("Usage: weave-driver <base> <ours> <theirs> [marker-size] [file-path]");
                 eprintln!("       weave-driver <base> <ours> <theirs> -o <output> [-l <marker-length>] [-p <path>]");
+                eprintln!("       weave-driver <base> <side>... --reduce-sides [-o <output>] [-l <len>] [-p <path>]");
                 eprintln!("  Invoked by git as a merge driver, or by jj as a merge tool.");
                 eprintln!("  Run `weave-driver --help` for the full exit-code contract.");
             }
@@ -260,6 +294,8 @@ fn run(started: std::time::Instant) -> Result<Verdict, Refusal> {
     // can export environment variables but cannot easily append flags.
     let mut audit_enabled = env_flag("WEAVE_AUDIT");
     let mut marker_length: Option<usize> = None;
+    let mut path_override: Option<String> = None;
+    let mut reduce_sides = false;
     let mut positional: Vec<String> = Vec::new();
     let mut i = 1;
     while i < raw_args.len() {
@@ -286,6 +322,10 @@ fn run(started: std::time::Instant) -> Result<Verdict, Refusal> {
                 audit_enabled = true;
                 i += 1;
             }
+            "--reduce-sides" => {
+                reduce_sides = true;
+                i += 1;
+            }
             "-l" | "--marker-length" => {
                 if i + 1 < raw_args.len() {
                     marker_length = raw_args[i + 1].parse::<usize>().ok();
@@ -294,11 +334,10 @@ fn run(started: std::time::Instant) -> Result<Verdict, Refusal> {
             }
             "-p" | "--path" => {
                 if i + 1 < raw_args.len() {
-                    // Will be picked up from positional or used directly
-                    positional.push(raw_args[i + 1].clone());
+                    path_override = Some(raw_args[i + 1].clone());
                     i += 2;
                 } else {
-                    i += 1;
+                    return Err(Refusal::FlagNeedsValue { flag: "-p/--path" });
                 }
             }
             _ => {
@@ -312,33 +351,22 @@ fn run(started: std::time::Instant) -> Result<Verdict, Refusal> {
     // jj calls:  weave-driver $base $left $right -o $output -l $marker_length -p $path
     // %O = ancestor (base), %A = current (ours), %B = other (theirs)
     // %L = conflict marker size, %P = file path
-    if positional.len() < 3 {
-        return Err(Refusal::NotEnoughArguments {
-            got: positional.len(),
-        });
-    }
-
+    let inputs = split_positionals(&positional, path_override.as_deref(), reduce_sides)?;
     let base_path = &positional[0];
-    let ours_path = &positional[1];
-    let theirs_path = &positional[2];
-    // Git calls: %O %A %B %L %P (positional[3] = marker size, positional[4] = file path)
-    // jj calls: base left right -o output -l marker_length -p path (flags already parsed above)
-    // Note: positional[3] from git (%L) does NOT trigger standard markers; only the -l flag does.
-    let file_path = positional
-        .get(4)
-        .or_else(|| positional.get(3))
-        .cloned()
-        .unwrap_or_else(|| ours_path.clone());
+    let side_paths = &inputs.sides;
+    let file_path = &inputs.file_path;
 
     // Read input files
     let read_at = std::time::Instant::now();
     let base = read_input(base_path, "base")?;
-    let ours = read_input(ours_path, "ours")?;
-    let theirs = read_input(theirs_path, "theirs")?;
+    let mut side_texts: Vec<String> = Vec::with_capacity(side_paths.len());
+    for (k, path) in side_paths.iter().enumerate() {
+        side_texts.push(read_input(path, side_label(k))?);
+    }
     let ms_read = elapsed_ms(read_at);
 
     // Detect binary content (null bytes in first 8KB)
-    if is_binary(&base) || is_binary(&ours) || is_binary(&theirs) {
+    if is_binary(&base) || side_texts.iter().any(|s| is_binary(s)) {
         return Err(Refusal::BinaryInput {
             path: file_path.clone(),
         });
@@ -363,8 +391,16 @@ fn run(started: std::time::Instant) -> Result<Verdict, Refusal> {
         set_attribute: Some(git_set_attribute),
     };
     let merged_at = std::time::Instant::now();
-    let result = entity_merge_fmt(&base, &ours, &theirs, &file_path, &fmt, &host);
+    let fold = fold_sides(&base, &side_texts, file_path, &fmt, &host);
     let ms_merge = elapsed_ms(merged_at);
+    let result = fold.result;
+    // Sides that were never folded because the fold conflicted first: named on
+    // stderr below, never silently dropped.
+    let unfolded = fold.unfolded;
+    // The last merge step that ran. The sidecar documents (`weave explain` and
+    // the findings file) are defined on a 3-way merge, so the pair that
+    // produced the final result is what they describe.
+    let (pair_base, pair_ours, pair_theirs) = fold.last;
 
     // The pull channel's hint. A conflicted artifact is the only place an
     // agent is guaranteed to look, so it is the only place worth teaching from;
@@ -377,8 +413,11 @@ fn run(started: std::time::Instant) -> Result<Verdict, Refusal> {
         weave_core::conflict::teach_on_marker(&result.content, &file_path, fmt.marker_length)
     };
     let content = &content;
-    // Write result: to -o path if specified (jj), else to ours path (git convention: %A)
-    let write_path = output_override.as_deref().unwrap_or(ours_path);
+    // Write result: to -o path if specified (jj), else to the first side's
+    // path (git convention: %A is the current version).
+    let write_path = output_override
+        .as_deref()
+        .unwrap_or(side_paths[0].as_str());
     if let Err(source) = fs::write(write_path, content) {
         return Err(Refusal::UnwritableOutput {
             path: write_path.to_string(),
@@ -390,6 +429,9 @@ fn run(started: std::time::Instant) -> Result<Verdict, Refusal> {
     // machine-parseable line per warning to stderr, with a stable prefix, so
     // "clean with warnings" is an observable product state. Never affects the
     // exit code — warnings are always advisory.
+    //
+    // A multi-sided fold collects its steps' warnings (see `fold_sides`), so
+    // this is every advisory raised on the way to the written file.
     for w in &result.warnings {
         println_warning(w);
     }
@@ -424,7 +466,13 @@ fn run(started: std::time::Instant) -> Result<Verdict, Refusal> {
     // reads it — the same shape `weave explain --json` prints, so there is one
     // producer and not two.
     if env_flag("WEAVE_FINDINGS") && !result.is_clean() {
-        let doc = weave_core::explain::explain(&base, &ours, &theirs, &file_path, &host);
+        let doc = weave_core::explain::explain(
+            &pair_base,
+            &pair_ours,
+            &pair_theirs,
+            &file_path,
+            &host,
+        );
         let path = format!(
             "{}.weave-findings.json",
             audit_base_path(&file_path, write_path)
@@ -513,8 +561,12 @@ fn run(started: std::time::Instant) -> Result<Verdict, Refusal> {
             "findings": result.conflicts.len() + result.warnings.len(),
             "audit_rows": result.audit.len(),
             "bytes_base": base.len(),
-            "bytes_ours": ours.len(),
-            "bytes_theirs": theirs.len(),
+            // For a multi-sided run these describe the LAST fold step, the
+            // pair that produced the result: with more than two sides there
+            // is no single "ours"/"theirs" input, and the event schema is
+            // unchanged (a new field would need a schema minor bump).
+            "bytes_ours": pair_ours.len(),
+            "bytes_theirs": pair_theirs.len(),
             "bytes_out": content.len(),
             "markers": if marker_length.is_some() { "standard" } else { "enhanced" },
             "line_merge_granted": host.line_merge.is_some(),
@@ -533,6 +585,13 @@ fn run(started: std::time::Instant) -> Result<Verdict, Refusal> {
             result.conflicts.len(),
             file_path
         );
+        if unfolded > 0 {
+            eprintln!(
+                "weave: the side fold stopped at the first conflict; \
+                 {unfolded} later side(s) were NOT folded (reorder them first, \
+                 or resolve this conflict and re-run)"
+            );
+        }
         eprintln!(
             "weave: run 'weave explain {file_path}' for per-hunk detail, \
 'weave check' to verify your resolution"
@@ -547,7 +606,131 @@ fn run(started: std::time::Instant) -> Result<Verdict, Refusal> {
     }
 }
 
-/// Read a UTF-8 file to completion, or say which of the three it was.
+/// The positional layout of one invocation, after git's trailing slots have
+/// been separated from the side list.
+struct Inputs {
+    /// One path per side file, in fold order. At least two (enforced in `run`).
+    sides: Vec<String>,
+    /// The repository path of the merged file (git's `%P`, jj's `-p`).
+    file_path: String,
+}
+
+/// Split the positional arguments into side files and the file path.
+///
+/// Three layouts reach this:
+///
+/// * git: `<base> <ours> <theirs> [marker-size] [file-path]` — positions 3 and
+///   4 are git's trailing slots, never side files (positional[3] from git
+///   `%L` does NOT trigger standard markers; only the -l flag does);
+/// * jj: `<base> <left> <right>`, with `-p` already carrying the file path;
+/// * multi-sided: `<base> <side>... --reduce-sides`, with no trailing slots.
+///
+/// A multi-sided invocation cannot also be a git `%L %P` one, so `reduce_sides`
+/// is the whole disambiguation: without it the layout is exactly git's or jj's
+/// and nothing is guessed; with it, everything after the base is a side.
+fn split_positionals(
+    positional: &[String],
+    path_override: Option<&str>,
+    reduce_sides: bool,
+) -> Result<Inputs, Refusal> {
+    if positional.len() < 3 {
+        return Err(Refusal::NotEnoughArguments {
+            got: positional.len(),
+        });
+    }
+    let (sides, trailing): (Vec<String>, &[String]) = if reduce_sides {
+        (positional[1..].to_vec(), &[])
+    } else if positional.len() > 5 {
+        return Err(Refusal::AmbiguousExtraArguments {
+            got: positional.len(),
+        });
+    } else {
+        // Git's slots start at index 3; with three positionals there are none.
+        (positional[1..3].to_vec(), &positional[3.min(positional.len())..])
+    };
+    let file_path = path_override
+        .map(str::to_string)
+        .or_else(|| trailing.last().cloned())
+        .unwrap_or_else(|| sides[0].clone());
+    Ok(Inputs { sides, file_path })
+}
+
+/// What a (possibly multi-sided) fold produced.
+struct Fold {
+    result: weave_core::MergeResult,
+    /// Sides after the one the fold stopped at, never merged.
+    unfolded: usize,
+    /// The `(base, ours, theirs)` of the last merge that ran, for the
+    /// documents defined on one 3-way merge.
+    last: (String, String, String),
+}
+
+/// Fold every side into one result, pairwise, left to right, through
+/// weave-core's entity merge.
+///
+/// Two sides is exactly one merge, which is the git and jj contract and must
+/// stay byte-identical to it. More sides exist because a multi-sided jj
+/// conflict has them, and there is no N-way primitive in weave-core: the fold
+/// is the only composition that keeps every merge decision inside the crate
+/// that owns it. It is order-sensitive, and it stops at the first conflict:
+/// merging later sides into marked text would produce a file no side wrote,
+/// under the name of a merge that failed.
+///
+/// Warnings are collected from every fold step, not just the last one: each
+/// step is a real merge of a real side, and an advisory from step 1 is still
+/// true of the final file. Repeats are dropped, since the running result
+/// carries earlier steps' text into later ones.
+fn fold_sides(
+    base: &str,
+    sides: &[String],
+    file_path: &str,
+    fmt: &MarkerFormat,
+    host: &Host,
+) -> Fold {
+    let mut acc = sides[0].clone();
+    let mut result = entity_merge_fmt(base, &acc, &sides[1], file_path, fmt, host);
+    let mut last = (base.to_string(), acc.clone(), sides[1].clone());
+    let mut used = 2;
+    let mut warnings: Vec<weave_core::SemanticWarning> = result.warnings.clone();
+    while result.is_clean() && used < sides.len() {
+        acc = result.content;
+        result = entity_merge_fmt(base, &acc, &sides[used], file_path, fmt, host);
+        last = (base.to_string(), acc, sides[used].clone());
+        used += 1;
+        warnings.extend(result.warnings.iter().cloned());
+    }
+    let mut seen: Vec<String> = Vec::new();
+    // Only across steps: with one step there is nothing to dedup against, and
+    // the two-side path must keep every warning it always printed.
+    if used > 2 {
+        warnings.retain(|w| {
+            let key = w.to_string();
+            let fresh = !seen.contains(&key);
+            if fresh {
+                seen.push(key);
+            }
+            fresh
+        });
+    }
+    result.warnings = warnings;
+    Fold {
+        result,
+        unfolded: sides.len() - used,
+        last,
+    }
+}
+
+/// The label a side file is read under, in error messages: `ours` and
+/// `theirs` keep their names for the two-side case, extra sides share one.
+fn side_label(index: usize) -> &'static str {
+    match index {
+        0 => "ours",
+        1 => "theirs",
+        _ => "side",
+    }
+}
+
+/// Read a UTF-8 file to completion, or say which input it was.
 ///
 /// The three merge inputs (base/ours/theirs) share this failure mode
 /// exactly: an unreadable input is not a conflict, it is an error that must
@@ -807,6 +990,98 @@ mod tests {
             audit_output_path("no/such/dir/app.py", "/tmp/git-temp-ABC"),
             "/tmp/git-temp-ABC.weave-audit.json"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Positional layout: git's trailing slots vs a multi-sided side list
+    // -----------------------------------------------------------------------
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The git shape: `%O %A %B %L %P`. The marker size is positional 3 and
+    /// the file path positional 4, exactly as before.
+    #[test]
+    fn git_shape_splits_marker_size_and_path() {
+        let p = args(&["base", "ours", "theirs", "7", "src/app.py"]);
+        let i = split_positionals(&p, None, false).unwrap();
+        assert_eq!(i.sides, args(&["ours", "theirs"]));
+        assert_eq!(i.file_path, "src/app.py");
+    }
+
+    /// `%O %A %B %L` without `%P`: the marker size is not a side file. The
+    /// path falls back to the last trailing slot, which is the marker size
+    /// string itself — the pre-existing behaviour, kept byte for byte.
+    #[test]
+    fn git_shape_without_path_keeps_marker_size_out_of_the_sides() {
+        let p = args(&["base", "ours", "theirs", "7"]);
+        let i = split_positionals(&p, None, false).unwrap();
+        assert_eq!(i.sides, args(&["ours", "theirs"]));
+        assert_eq!(i.file_path, "7");
+    }
+
+    /// A bare fourth positional that is not a number is a path, as before.
+    #[test]
+    fn git_shape_with_path_but_no_marker_size() {
+        let p = args(&["base", "ours", "theirs", "src/app.py"]);
+        let i = split_positionals(&p, None, false).unwrap();
+        assert_eq!(i.sides, args(&["ours", "theirs"]));
+        assert_eq!(i.file_path, "src/app.py");
+    }
+
+    /// The jj shape: three positionals, path from `-p`.
+    #[test]
+    fn jj_shape_takes_the_path_from_the_flag() {
+        let p = args(&["base", "left", "right"]);
+        let i = split_positionals(&p, Some("src/app.py"), false).unwrap();
+        assert_eq!(i.sides, args(&["left", "right"]));
+        assert_eq!(i.file_path, "src/app.py");
+    }
+
+    /// More than two sides, only spelled with `--reduce-sides`: every
+    /// positional after the base is a side, and a numeric one is not a marker
+    /// size.
+    #[test]
+    fn reduce_sides_makes_every_extra_positional_a_side() {
+        let p = args(&["base", "s1", "s2", "s3", "s4"]);
+        let i = split_positionals(&p, None, true).unwrap();
+        assert_eq!(i.sides, args(&["s1", "s2", "s3", "s4"]));
+        assert_eq!(i.file_path, "s1");
+        let p = args(&["base", "s1", "s2", "7"]);
+        let i = split_positionals(&p, None, true).unwrap();
+        assert_eq!(i.sides, args(&["s1", "s2", "7"]));
+    }
+
+    /// Without the flag, a sixth positional cannot be told apart from a
+    /// side list, so it is refused rather than guessed.
+    #[test]
+    fn six_positionals_without_reduce_sides_is_refused() {
+        let p = args(&["base", "ours", "theirs", "7", "path", "extra"]);
+        assert!(matches!(
+            split_positionals(&p, None, false),
+            Err(Refusal::AmbiguousExtraArguments { got: 6 })
+        ));
+    }
+
+    /// With `--reduce-sides`, one positional after the base is one side and
+    /// there is nothing to fold it against: refused as a usage error rather
+    /// than crashing on `sides[1]`.
+    #[test]
+    fn reduce_sides_with_a_single_side_is_refused() {
+        let p = args(&["base", "only"]);
+        assert!(matches!(
+            split_positionals(&p, None, true),
+            Err(Refusal::NotEnoughArguments { got: 2 })
+        ));
+    }
+
+    #[test]
+    fn two_positionals_is_not_enough() {
+        assert!(matches!(
+            split_positionals(&args(&["base", "ours"]), None, false),
+            Err(Refusal::NotEnoughArguments { got: 2 })
+        ));
     }
 }
 
